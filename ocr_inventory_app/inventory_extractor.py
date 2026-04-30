@@ -259,7 +259,7 @@ _GARBAGE_SIGNAL_RE = re.compile(
     re.UNICODE,
 )
 _GARBAGE_WINDOW = 14
-_GARBAGE_FREQ = 0.60
+_GARBAGE_FREQ = 0.85
 
 
 def _garbage_start(text: str) -> int:
@@ -279,6 +279,7 @@ def _garbage_start(text: str) -> int:
 
 
 def _truncate_at_garbage(text: str) -> str:
+    return text
     idx = _garbage_start(text)
     return text[:idx].rstrip(" ,-–—:;")
 
@@ -534,7 +535,7 @@ def line_is_pure_noise(text: str) -> bool:
         return True
     if re.fullmatch(r"[|I\[\]l\s\-–—]+", t):
         return True
-    if len(t) <= 2 and not t.isdigit():
+    #if len(t) <= 2 and not t.isdigit():
         return True
     if looks_like_header(t) or looks_like_meta(t):
         return True

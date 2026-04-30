@@ -97,7 +97,7 @@ class TablePipeline:
             len(candidate_blocks),
         )
         min_improvement = float(
-            getattr(self.config, "table_row_min_improvement", 0.06)
+            getattr(self.config, "table_row_min_improvement", 0.12)
         )
 
         candidate_chars = sum(len((b.text or "").strip()) for b in candidate_blocks)
@@ -106,7 +106,7 @@ class TablePipeline:
         if (
             candidate_blocks
             and candidate_score > best_score + min_improvement
-            and candidate_chars >= safe_chars * 0.75
+            and candidate_chars >= safe_chars * 0.95
         ):
             best_blocks = candidate_blocks
             best_score = candidate_score

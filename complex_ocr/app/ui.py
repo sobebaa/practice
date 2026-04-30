@@ -425,12 +425,59 @@ footer { display: none !important; }
     border-bottom-color: var(--amber);
 }
 
-/* Search highlights */
-.ocr-text-body mark {
-    background: #f3e7b3;
-    color: var(--ink);
-    padding: 0 2px;
+/* Search highlights — bright yellow so hits are unmissable */
+.ocr-text-body mark,
+.search-full-view mark {
+    background: #ffe066 !important;
+    color: #1a1a00 !important;
+    padding: 0 3px;
     border-radius: 3px;
+    border-bottom: 2px solid #f59e0b !important;
+    font-weight: 600 !important;
+}
+mark.first-hit {
+    outline: 2px solid #f59e0b;
+    outline-offset: 1px;
+}
+.search-full-view {
+    font-size: 14px;
+    line-height: 1.85;
+    color: var(--ink-2);
+    font-family: 'DM Sans', sans-serif;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.search-full-view .ocr-page-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: .07em;
+    text-transform: uppercase;
+    color: var(--ink-4);
+    padding: 6px 0 6px;
+    border-top: 1px solid var(--border);
+    margin-bottom: 10px;
+    display: block;
+}
+.search-full-view .ocr-text-block {
+    margin-bottom: 8px;
+}
+.search-hit-banner {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    background: var(--paper);
+    border-bottom: 1px solid var(--border);
+    padding: 7px 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.search-hit-badge {
+    background: #ffe066;
+    color: #7a5200;
+    border-radius: 10px;
+    padding: 1px 9px;
+    font-weight: 700;
+    font-size: 11px;
 }
 
 /* Search bar in text panel */
@@ -581,14 +628,21 @@ _BRIDGE_JS = """
 
 #  TEXT HELPERS
 
-def _hl(text: str) -> str:
+def _hl(text: str, first_anchor: bool = False) -> str:
+    """Convert [[word]] markers to <mark>. Keeps old calls compatible."""
     parts = re.split(r"\[\[(.*?)\]\]", text or "")
     out = []
+    first_hit_done = False
     for i, part in enumerate(parts):
         if i % 2 == 0:
             out.append(html.escape(part))
         else:
-            out.append(f"<mark>{html.escape(part)}</mark>")
+            word = html.escape(part)
+            if first_anchor and not first_hit_done:
+                out.append(f'<mark id="first-search-hit" class="first-hit">{word}</mark>')
+                first_hit_done = True
+            else:
+                out.append(f"<mark>{word}</mark>")
     return "".join(out)
 
 
@@ -1056,6 +1110,127 @@ def _render_review_context(block_text: str, start: int, end: int) -> str:
     return f"<div class='corr-ctx'>{prefix}{mid}{suffix}</div>"
 
 
+
+def _render_full_text_with_highlights(
+    payload: dict,
+    query: str,
+    mode: str,
+    engine_cls,
+) -> str:
+    """
+    Render the full OCR text with all matches highlighted.
+    Does not create new Gradio components; returns HTML for existing panels.
+    """
+    q = (query or "").strip()
+    if not q or not payload:
+        return ""
+
+    doc = payload.get("doc")
+    name = html.escape(str(payload.get("name") or ""))
+    parts: list[str] = []
+    match_count = 0
+    first_mark = True
+
+    def render_text_with_hits(raw: str, hits: list[tuple[int, int]]) -> str:
+        nonlocal first_mark
+        if not hits:
+            return html.escape(raw)
+        rendered = ""
+        pos = 0
+        for start, end in sorted(set(hits)):
+            start = max(0, min(start, len(raw)))
+            end = max(start, min(end, len(raw)))
+            if start < pos:
+                continue
+            rendered += html.escape(raw[pos:start])
+            word = html.escape(raw[start:end])
+            if first_mark:
+                rendered += f'<mark id="first-search-hit" class="first-hit">{word}</mark>'
+                first_mark = False
+            else:
+                rendered += f"<mark>{word}</mark>"
+            pos = end
+        rendered += html.escape(raw[pos:])
+        return rendered
+
+    if doc is not None:
+        blocks = getattr(doc, "blocks", []) or []
+        try:
+            engine = engine_cls(mode=mode)
+            matches = engine.search(blocks, q)
+        except Exception:
+            matches = []
+
+        hit_map: dict[int, list[tuple[int, int]]] = {}
+        q_pat = re.compile(re.escape(q), re.IGNORECASE)
+        for block in blocks:
+            raw = (getattr(block, "text", "") or "").strip()
+            if not raw:
+                continue
+            found = [(m.start(), m.end()) for m in q_pat.finditer(raw)]
+            if found:
+                hit_map[id(block)] = found
+
+        match_count = sum(len(v) for v in hit_map.values())
+        # If search engine found morph matches but exact regex did not, fall back to snippets.
+        if match_count == 0 and matches:
+            for m in matches:
+                raw = (getattr(m.block, "text", "") or "").strip()
+                snippet = m.highlighted_text()
+                marked_words = re.findall(r"\[\[(.*?)\]\]", snippet or "")
+                for marked in marked_words:
+                    mm = re.search(re.escape(marked), raw, re.IGNORECASE)
+                    if mm:
+                        hit_map.setdefault(id(m.block), []).append((mm.start(), mm.end()))
+            match_count = sum(len(v) for v in hit_map.values())
+
+        all_pages = sorted(set(int(getattr(b, "page", 1) or 1) for b in blocks))
+        total_pg = len(all_pages)
+        for pg in all_pages:
+            pg_blocks = [b for b in blocks if int(getattr(b, "page", 1) or 1) == pg]
+            if total_pg > 1:
+                parts.append(f"<span class='ocr-page-label'>Страница {pg} / {total_pg}</span>")
+            for block in pg_blocks:
+                raw = (getattr(block, "text", "") or "").strip()
+                if not raw:
+                    continue
+                rendered = render_text_with_hits(raw, hit_map.get(id(block), []))
+                parts.append(f"<div class='ocr-text-block'>{rendered}</div>")
+    else:
+        raw = str(payload.get("text") or "")
+        if not raw.strip():
+            return ""
+        q_pat = re.compile(re.escape(q), re.IGNORECASE)
+        hits = [(m.start(), m.end()) for m in q_pat.finditer(raw)]
+        match_count = len(hits)
+        parts.append(f"<div class='ocr-text-block'>{render_text_with_hits(raw, hits)}</div>")
+
+    if not parts:
+        return ""
+
+    badge_count = (
+        f'<span class="search-hit-badge">{match_count}</span> совпадений'
+        if match_count else "Совпадений не найдено"
+    )
+    scroll_js = (
+        "<script>setTimeout(function(){"
+        "var el=document.getElementById('first-search-hit');"
+        "if(el){el.scrollIntoView({behavior:'smooth',block:'center'});}"
+        "},120);</script>"
+    )
+
+    return (
+        "<div class='panel-shell'>"
+        "<div class='search-hit-banner'>"
+        f"<strong>{name}</strong>&ensp;·&ensp;{badge_count}"
+        f"&ensp;·&ensp;<em style='color:var(--ink-4);font-size:11px'>запрос: «{html.escape(q)}»</em>"
+        "</div>"
+        "<div class='panel-body'>"
+        "<div class='search-full-view'>"
+        + "".join(parts) +
+        "</div></div>" + scroll_js + "</div>"
+    )
+
 #  BUILD INTERFACE
 
 def _build_interface():
@@ -1404,7 +1579,7 @@ def _build_interface():
 
     def _file_run_outputs_blank(msg=''):
         return (
-            gr.update(value=''),
+            gr.update(value='', visible=True),
             _hu(_panel_empty_doc()),
             _su(msg, bool(msg)),
             _fu(),
@@ -1424,63 +1599,24 @@ def _build_interface():
         q = (query or '').strip()
         if not q:
             return '', ''
+
+        highlighted = _render_full_text_with_highlights(
+            payload, q, mode=mode, engine_cls=OCRSearchEngine
+        )
+        if not highlighted:
+            return '', f'Совпадений по «{q}» не найдено.'
+
         doc = payload.get('doc')
         if doc is not None:
-            engine  = OCRSearchEngine(mode=mode)
-            matches = engine.search(getattr(doc, 'blocks', []) or [], q)
-            if not matches:
-                return '', f'Совпадений по «{q}» не найдено.'
-            parts = [
-                "<div class='panel-shell'>",
-                "<div class='panel-head'>",
-                "<span class='panel-label'>Результаты поиска</span>",
-                f"<span class='panel-meta'>{len(matches)} совпад.</span>",
-                "</div>",
-                "<div class='panel-body'><div class='ocr-text-body'>",
-            ]
-            for m in matches[:20]:
-                snippet   = m.highlighted_text()
-                pg_label  = (
-                    f"<span style='font-size:11px;color:var(--ink-4);margin-right:6px'>"
-                    f"стр.{m.block.page}</span>"
-                    if m.block.page > 1 else ""
-                )
-                parts.append(f"<div class='ocr-text-block'>{pg_label}{_hl(snippet)}</div>")
-            parts.append('</div></div></div>')
-            return ''.join(parts), f'✓ Найдено совпадений: {len(matches)}'
-        # fallback: plain text search
-        text_val = str(payload.get('text') or '')
-        low      = text_val.lower()
-        q_low    = q.lower()
-        snippets = []
-        start_at = 0
-        while len(snippets) < 20:
-            pos = low.find(q_low, start_at)
-            if pos < 0:
-                break
-            s       = max(0, pos - 80)
-            e       = min(len(text_val), pos + len(q) + 120)
-            snippet = (
-                html.escape(text_val[s:pos])
-                + '<mark>' + html.escape(text_val[pos:pos + len(q)]) + '</mark>'
-                + html.escape(text_val[pos + len(q):e])
-            )
-            if s > 0:   snippet = '…' + snippet
-            if e < len(text_val): snippet += '…'
-            snippets.append(f"<div class='ocr-text-block'>{snippet}</div>")
-            start_at = pos + len(q)
-        if not snippets:
-            return '', f'Совпадений по «{q}» не найдено.'
-        html_out = (
-            "<div class='panel-shell'><div class='panel-head'>"
-            "<span class='panel-label'>Результаты поиска</span></div>"
-            "<div class='panel-body'><div class='ocr-text-body'>"
-            + ''.join(snippets)
-            + '</div></div></div>'
-        )
-        return html_out, f'✓ Найдено совпадений: {len(snippets)}'
+            try:
+                engine = OCRSearchEngine(mode=mode)
+                n = len(engine.search(getattr(doc, 'blocks', []) or [], q))
+            except Exception:
+                n = 0
+        else:
+            n = len(re.findall(re.escape(q), payload.get('text') or '', re.IGNORECASE))
 
-    # Single-file OCR
+        return highlighted, f'✓ Найдено совпадений: {n}'
 
     def run_single_file(file_obj, use_gpu, pc, hw, trocr, tess, surya_enabled, dbg, fmt):
         fp = _rp(file_obj)
@@ -1495,7 +1631,7 @@ def _build_interface():
         _live_progress["file"]["percent"] = 0.0
 
         yield (
-            gr.update(value=''),
+            gr.update(value='', visible=True),
             _hu(_panel_empty_doc()),
             _su(f'⏳ Обработка файла: {path.name}'),
             _fu(),
@@ -1614,7 +1750,7 @@ def _build_interface():
 
     def _folder_blank(msg=''):
         return (
-            gr.update(value=''),
+            gr.update(value='', visible=True),
             _hu(_panel_empty_doc()),
             _su(msg),
             _folder_doc_choices(None),
@@ -1630,16 +1766,16 @@ def _build_interface():
             gr.update(value='', visible=False),
         )
 
-    # open_folder_doc shows highlighted results when query present
+    # open_folder_doc opens selected document only. Search/highlighting is disabled.
 
     def open_folder_doc(selected_path, fmt, last_query=""):
         payload = _folder_s['global_index'].get(selected_path)
         if not payload:
             return (
                 _hu(_panel_empty_doc()),
-                gr.update(value=''),
+                gr.update(value='', visible=True),
                 _su(''),
-                _folder_search_choices([]),
+                gr.update(value=None, visible=False),
                 gr.update(value='', visible=False),
             )
         _folder_s.update(
@@ -1650,65 +1786,46 @@ def _build_interface():
         )
         doc_html  = _doc_html_for_payload(payload)
         stats     = _render_stats(payload, indexed_count=len(_folder_s['index_order']))
-        plain_txt = _folder_s['text']
-
-        q = (last_query or '').strip()
-        if q and payload.get('doc') is not None:
-            engine  = OCRSearchEngine(mode='morph')
-            matches = engine.search(getattr(payload['doc'], 'blocks', []) or [], q)
-            if matches:
-                parts = [
-                    "<div class='panel-shell'>",
-                    "<div class='panel-head'>",
-                    "<span class='panel-label'>Результаты поиска</span>",
-                    f"<span class='panel-meta'>{len(matches)} совпад. · {html.escape(payload['name'])}</span>",
-                    "</div>",
-                    "<div class='panel-body'><div class='ocr-text-body'>",
-                ]
-                for m in matches[:40]:
-                    snippet  = m.highlighted_text()
-                    pg_label = (
-                        f"<span style='font-size:11px;color:var(--ink-4);margin-right:6px'>"
-                        f"стр.{m.block.page}</span>"
-                        if m.block.page > 1 else ""
-                    )
-                    parts.append(f"<div class='ocr-text-block'>{pg_label}{_hl(snippet)}</div>")
-                parts.append('</div></div></div>')
-                return (
-                    _hu(doc_html),
-                    gr.update(value=plain_txt),
-                    _su(stats),
-                    _folder_search_choices([]),
-                    gr.update(value=''.join(parts), visible=True),
-                )
+        plain_txt = payload['json'] if fmt == 'JSON' else (payload.get('text') or '')
 
         return (
             _hu(doc_html),
-            gr.update(value=plain_txt),
+            gr.update(value=plain_txt, visible=True),
             _su(stats),
-            _folder_search_choices([]),
+            gr.update(value=None, visible=False),
             gr.update(value='', visible=False),
         )
 
-    # search_folder - searches all indexed docs, returns sorted results
-
     def search_folder(query, mode):
+        """
+        Search across indexed folder documents.
+        Returns only the selectable results list + status + saved query.
+        It does NOT auto-open the first result, so the user can choose a file
+        from the results list and the preview/text panels are not overwritten.
+        """
         q = (query or '').strip()
         if not q:
-            return _folder_search_choices([]), _su(''), q
+            return (
+                _folder_search_choices([]),
+                _su(''),
+                q,
+            )
+
         engine = OCRSearchEngine(mode=mode)
         q_cmp  = q.lower()
         results = []
+
         for fp in _folder_s['global_order']:
             payload = _folder_s['global_index'].get(fp)
             if not payload:
                 continue
+
             doc = payload.get('doc')
             if doc is not None:
                 matches = engine.search(getattr(doc, 'blocks', []) or [], q)
                 if not matches:
                     continue
-                first   = matches[0]
+                first       = matches[0]
                 snippet_raw = first.highlighted_text()
                 summary     = re.sub(r'\[\[(.*?)\]\]', r'\1', snippet_raw)
                 summary     = re.sub(r'\s+', ' ', summary).strip()
@@ -1722,18 +1839,32 @@ def _build_interface():
                 start   = max(0, pos - 60)
                 end     = min(len(text), pos + len(q) + 80)
                 summary = text[start:end].strip()
-                if start > 0: summary = '…' + summary
-                if end < len(text): summary += '…'
+                if start > 0:
+                    summary = '…' + summary
+                if end < len(text):
+                    summary += '…'
                 count = low.count(q_cmp) or 1
-            results.append({'path': fp, 'count': count, 'summary': summary[:140]})
+
+            results.append({
+                'path': fp,
+                'count': count,
+                'summary': summary[:140],
+            })
 
         if not results:
-            return _folder_search_choices([]), _su(f'Совпадений по «{q}» не найдено.'), q
+            return (
+                _folder_search_choices([]),
+                _su(f'Совпадений по «{q}» не найдено.'),
+                q,
+            )
 
         results.sort(key=lambda r: -r['count'])
-        return _folder_search_choices(results), _su(f'✓ Найдено файлов: {len(results)}'), q
 
-    # Folder OCR
+        return (
+            _folder_search_choices(results),
+            _su(f'✓ Найдено файлов: {len(results)}. Выберите файл в списке результатов ниже.'),
+            q,
+        )
 
     def run_folder(folder_path, use_gpu, pc, hw, trocr, tess, surya_enabled, dbg, fmt):
         folder_str = (folder_path or '').strip()
@@ -1770,7 +1901,7 @@ def _build_interface():
             _live_progress["folder"]["text"]    = f"Файл {i}/{total}: {path.name}"
 
             yield (
-                gr.update(value=''),
+                gr.update(value='', visible=True),
                 _hu(_panel_empty_doc()),
                 _su(f'⏳ Индексация {i}/{total}: {path.name}'),
                 _folder_doc_choices(None),
@@ -1864,9 +1995,9 @@ def _build_interface():
             _folder_doc_choices(current['path']),
             _folder_search_choices([]),
             _fu(),
-            gr.update(visible=True, value=''),
-            gr.update(visible=True),
-            gr.update(visible=True),
+            gr.update(visible=False, value=''),
+            gr.update(visible=False),
+            gr.update(visible=False),
             _su(''),
             *_check_saved_index(folder_str),
             gr.update(visible=True),
@@ -1883,7 +2014,7 @@ def _build_interface():
         except Exception as e:
             logger.exception('Load saved index failed')
             return (
-                gr.update(value=''), _hu(_panel_empty_doc()), _su(f'✗ Не удалось загрузить индекс: {e}'),
+                gr.update(value='', visible=True), _hu(_panel_empty_doc()), _su(f'✗ Не удалось загрузить индекс: {e}'),
                 _folder_doc_choices(None), _folder_search_choices([]), _fu(),
                 gr.update(visible=False, value=''), gr.update(visible=False), gr.update(visible=False),
                 _su(''), *_check_saved_index(fp), gr.update(visible=False), gr.update(visible=False),
@@ -1891,7 +2022,7 @@ def _build_interface():
             )
         if not indexed:
             return (
-                gr.update(value=''), _hu(_panel_empty_doc()), _su('⚠ Сохраненный индекс пустой или поврежден.'),
+                gr.update(value='', visible=True), _hu(_panel_empty_doc()), _su('⚠ Сохраненный индекс пустой или поврежден.'),
                 _folder_doc_choices(None), _folder_search_choices([]), _fu(),
                 gr.update(visible=False, value=''), gr.update(visible=False), gr.update(visible=False),
                 _su(''), *_check_saved_index(fp), gr.update(visible=False), gr.update(visible=False),
@@ -1918,9 +2049,9 @@ def _build_interface():
             _folder_doc_choices(current['path']),
             _folder_search_choices([]),
             _fu(),
-            gr.update(visible=True, value=''),
-            gr.update(visible=True),
-            gr.update(visible=True),
+            gr.update(visible=False, value=''),
+            gr.update(visible=False),
+            gr.update(visible=False),
             _su(f'✓ Загружен сохраненный индекс: {len(order)} документ(ов).'),
             *_check_saved_index(fp),
             gr.update(visible=True),
@@ -2087,13 +2218,12 @@ def _build_interface():
 
                     with gr.Column(visible=False) as folder_search_row:
                         indexed_docs = gr.Dropdown(label='Документы в индексе', choices=[], visible=False)
-                        with gr.Row():
-                            search_q   = gr.Textbox(label='Поиск по всем файлам', placeholder='Введите слово или фразу…', scale=6, visible=False)
-                            search_btn = gr.Button('Найти', scale=1, visible=False)
-                        search_mode = gr.Radio(['morph', 'exact'], value='morph', label='Режим поиска', visible=False)
 
-                    search_results             = gr.Dropdown(label='Результаты поиска', choices=[], visible=False)
-                    folder_search_result_panel = gr.HTML('', visible=False)
+                    # Поиск по индексу убран. Скрытые компоненты оставлены только для совместимости с outputs Gradio.
+                    search_q       = gr.Textbox(label='Поиск по всем файлам', visible=False)
+                    search_btn     = gr.Button('Найти', visible=False)
+                    search_mode    = gr.Radio(['morph', 'exact'], value='morph', label='Режим поиска', visible=False)
+                    search_results = gr.Dropdown(label='Результаты поиска', choices=[], visible=False)
 
                     folder_export = gr.File(label='Файл', visible=False)
                     folder_action = gr.Markdown('', elem_classes='status-md', visible=False)
@@ -2107,6 +2237,7 @@ def _build_interface():
                                 value='', lines=28, max_lines=36, interactive=True,
                                 placeholder='Здесь появится распознанный текст.',
                             )
+                            folder_search_result_panel = gr.HTML('', visible=False)
                     with gr.Row():
                         folder_save_btn          = gr.Button('💾 Сохранить индекс', variant='secondary')
                         folder_download_json_btn = gr.Button('↓ Скачать JSON',      variant='secondary')
