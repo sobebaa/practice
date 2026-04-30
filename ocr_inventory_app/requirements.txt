@@ -1,0 +1,7 @@
+pillow
+opencv-python
+numpy
+pandas
+pytesseract
+openpyxl
+pymupdf

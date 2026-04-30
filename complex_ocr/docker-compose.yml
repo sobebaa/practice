@@ -1,0 +1,11 @@
+services:
+  complex-ocr:
+    build: .
+    container_name: complex_ocr
+    ports:
+      - "7860:7860"
+    volumes:
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+    environment:
+      - PYTHONUNBUFFERED=1
